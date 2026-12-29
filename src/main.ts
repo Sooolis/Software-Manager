@@ -3,7 +3,7 @@ import { version as appVersion } from '../package.json';
 import { icon } from './icons';
 import { illustration } from './art';
 import { readStore, saveStore, esc, uid, dateLabel } from './store';
-import type { InstalledApp, NativeUpdate, UpdateInfo } from './store';
+import type { InstalledApp, NativeUpdate, UpdateInfo, CatalogApp, ResolvedVersion } from './store';
 
 type Page = 'overview' | 'apps' | 'updates' | 'history' | 'settings';
 const nav: { id: Page; label: string; icon: string }[] = [
@@ -21,6 +21,13 @@ let page: Page = 'overview';
 let query = '';
 let apps: InstalledApp[] = [];
 let updates: NativeUpdate[] = [];
+let catalog: CatalogApp[] = [];
+let appCatalog = new Map<string, CatalogApp>();
+let resolving = false;
+let resolvedCount = 0;
+let resolveTotal = 0;
+let refreshing = false;
+let refreshQueued = false;
 let inventoryState: 'loading' | 'done' | 'error' = 'loading';
 let updateState: 'loading' | 'done' | 'error' = 'loading';
 let inventoryError = '';
@@ -59,8 +66,30 @@ function render() {
     query = (e.target as HTMLInputElement).value; renderContent();
   });
 }
+function normalizeName(name: string) {
+  return name.normalize('NFKD').replace(/\p{M}/gu, '').toLocaleLowerCase('fr').replace(/[^\p{L}\p{N}]/gu, '');
+}
+function reconcileInventory() {
+  appCatalog = new Map();
+  const used = new Set<string>();
+  const key = (c: CatalogApp) => c.source+':'+c.packageId;
+  for (const app of apps) {
+    const matches = catalog.filter(c => !used.has(key(c)) && normalizeName(c.name) === normalizeName(app.name));
+    const match = matches.find(c => c.current === app.version) || (matches.length === 1 ? matches[0] : undefined);
+    if (match) { appCatalog.set(app.id, match); used.add(key(match)); }
+  }
+  for (const c of catalog) {
+    if (used.has(key(c))) continue;
+    const app: InstalledApp = { id: 'catalog:'+key(c), name: c.name, version: c.current, publisher: '' };
+    apps.push(app); appCatalog.set(app.id, c); used.add(key(c));
+  }
+  apps.sort((a,b) => a.name.localeCompare(b.name, 'fr'));
+  updates = catalog.filter(c => c.updateAvailable && c.latest).map(c => ({
+    name: c.name, packageId: c.packageId, current: c.current, latest: c.latest!, source: c.source
+  }));
+}
 function matchUpdate(a: InstalledApp) {
-  return updates.find(u => u.name.trim().toLocaleLowerCase() === a.name.trim().toLocaleLowerCase());
+  return appCatalog.get(a.id);
 }
 function appIcon(name: string) {
   const colors = ['violet','blue','orange','teal','pink','slate'];
@@ -75,9 +104,13 @@ function inventoryTable(list: InstalledApp[]) {
   return '<div class="table-scroll"><table><thead><tr><th>Application</th><th>Version installée</th><th>Dernière version</th><th>Statut</th></tr></thead><tbody>'+
     list.map(a => {
       const u = matchUpdate(a);
+      const latest = u?.latest || (u && resolving ? 'Recherche…' : '—');
+      const status = !u ? (updateState === 'done' ? 'Non associée' : 'À vérifier') :
+        u.updateAvailable ? 'Disponible' : !u.latest ? 'Version inconnue' :
+        u.current === u.latest ? 'À jour' : 'À comparer';
       return '<tr><td><div class="app-cell">'+appIcon(a.name)+'<div><strong>'+esc(a.name)+'</strong><small>'+esc(a.publisher || 'Éditeur non renseigné')+'</small></div></div></td>'+
-        '<td><span class="version">'+esc(a.version || '—')+'</span></td><td><span class="version">'+esc(u?.latest || '—')+'</span></td>'+
-        '<td>'+(u ? '<span class="badge pending"><i></i>Disponible</span>' : '<span class="badge neutral"><i></i>'+(updateState === 'done' ? 'Non signalée' : 'À vérifier')+'</span>')+'</td></tr>';
+        '<td><span class="version">'+esc(a.version || '—')+'</span></td><td><span class="version">'+esc(latest)+'</span></td>'+
+        '<td><span class="badge '+(u?.updateAvailable ? 'pending' : status === 'À jour' ? 'current' : 'neutral')+'"><i></i>'+status+'</span></td></tr>';
     }).join('')+'</tbody></table></div>';
 }
 function heading(eyebrow: string, title: string, description: string, action = '') {
@@ -88,6 +121,9 @@ function renderContent() {
   const term = query.trim().toLocaleLowerCase('fr');
   const filtered = apps.filter(a => (a.name+' '+a.publisher).toLocaleLowerCase('fr').includes(term));
   const refresh = button('refresh','Actualiser','refresh');
+  const catalogNote = updateState === 'error'
+    ? '<div class="native-note">'+esc(updateError)+'</div>'
+    : resolving ? '<div class="native-note">Recherche des versions WinGet · '+resolvedCount+' / '+resolveTotal+'</div>' : '';
   if (page === 'overview') {
     const stats = [
       { label: 'Applications installées', value: inventoryState === 'done' ? apps.length : '—', glyph: 'box', color: 'violet', sub: 'Inventaire Windows', target: 'apps' },
@@ -99,10 +135,10 @@ function renderContent() {
       '<section class="hero"><div class="hero-copy"><div class="hero-tag"><i></i> SUIVI DES VERSIONS</div><h2>Vos logiciels, en un seul endroit.</h2><p>Consultez les applications installées et les mises à jour proposées par WinGet.</p>'+
       button('nav','Voir les mises à jour','arrow','button hero-button','updates')+'</div>'+illustration+'</section>'+
       '<section class="stats">'+stats.map(s => '<button class="stat-card" data-action="nav" data-id="'+s.target+'"><div class="stat-top"><span class="stat-icon '+s.color+'">'+icon(s.glyph,22)+'</span><span class="stat-arrow">'+icon('arrow',16)+'</span></div><div class="stat-value">'+s.value+'</div><strong>'+s.label+'</strong><small>'+s.sub+'</small></button>').join('')+'</section>'+
-      '<section class="panel"><div class="panel-heading"><div><h2>Applications installées</h2><p>Inventaire détecté sur ce PC.</p></div>'+button('nav','Tout voir','arrow','button text-button','apps')+'</div>'+inventoryTable(filtered.slice(0,5))+'</section>';
+      '<section class="panel"><div class="panel-heading"><div><h2>Applications installées</h2><p>Inventaire détecté sur ce PC.</p></div>'+button('nav','Tout voir','arrow','button text-button','apps')+'</div>'+catalogNote+inventoryTable(filtered.slice(0,5))+'</section>';
   } else if (page === 'apps') {
     el.innerHTML = heading('INVENTAIRE','Applications','Applications enregistrées dans Windows sur ce PC.',refresh)+
-      '<section class="panel"><div class="panel-heading"><div><h2>Inventaire Windows</h2><p>'+filtered.length+' application(s) affichée(s).</p></div></div>'+inventoryTable(filtered)+'</section>';
+      '<section class="panel"><div class="panel-heading"><div><h2>Inventaire Windows</h2><p>'+filtered.length+' application(s) affichée(s). Versions fournies par WinGet lorsqu’une fiche est associée.</p></div></div>'+catalogNote+inventoryTable(filtered)+'</section>';
   } else if (page === 'updates') {
     const list = updates.filter(u => u.name.toLocaleLowerCase('fr').includes(term));
     el.innerHTML = heading('VERSIONS','Mises à jour','Versions disponibles selon WinGet.',refresh)+
@@ -126,24 +162,68 @@ function renderContent() {
       '<section class="panel settings-panel"><h2>Espace local</h2><form id="settings-form"><label>Nom de l’espace<input name="workspace" required maxlength="45" value="'+esc(data.workspace)+'"/></label><button class="button primary">Enregistrer</button></form></section>';
   }
 }
-async function refresh() {
-  inventoryState = 'loading'; updateState = 'loading'; inventoryError = ''; updateError = ''; render();
-  await Promise.all([
-    (async () => {
-      try {
-        if (!desktop) throw new Error('L’inventaire nécessite VersionHub sur Windows.');
-        apps = await invoke<InstalledApp[]>('scan_inventory'); inventoryState = 'done';
-      } catch (e) { inventoryState = 'error'; inventoryError = String(e); }
-      renderContent();
-    })(),
-    (async () => {
-      try {
-        if (!desktop) throw new Error('WinGet nécessite l’application de bureau Windows.');
-        updates = await invoke<NativeUpdate[]>('scan_updates'); updateState = 'done';
-      } catch (e) { updateState = 'error'; updateError = String(e); updates = []; }
-      render();
-    })()
-  ]);
+type CachedVersion = { latest: string; at: number };
+const cacheKey = 'versionhub.winget.versions.v1';
+function readVersionCache(): Record<string, CachedVersion> {
+  try { return JSON.parse(localStorage.getItem(cacheKey) || '{}') as Record<string, CachedVersion>; }
+  catch { return {}; }
+}
+async function resolveCatalog(force: boolean) {
+  const cache = readVersionCache();
+  const key = (c: { source: string; packageId: string }) => c.source+':'+c.packageId;
+  const missing: CatalogApp[] = [];
+  for (const c of catalog) {
+    if (c.latest) continue;
+    const saved = cache[key(c)];
+    if (!force && saved && typeof saved.latest === 'string' && Date.now() - saved.at < 6*3600000) {
+      c.latest = saved.latest;
+    } else missing.push(c);
+  }
+  resolving = missing.length > 0; resolvedCount = 0; resolveTotal = missing.length;
+  renderContent();
+  for (let i = 0; i < missing.length; i += 6) {
+    const batch = missing.slice(i,i+6);
+    try {
+      const results = await invoke<ResolvedVersion[]>('resolve_versions', {
+        packages: batch.map(c => ({ packageId: c.packageId, source: c.source }))
+      });
+      for (const result of results) {
+        const c = batch.find(x => key(x) === key(result));
+        if (c && result.latest) {
+          c.latest = result.latest; cache[key(c)] = { latest: result.latest, at: Date.now() };
+        }
+      }
+      try { localStorage.setItem(cacheKey,JSON.stringify(cache)); } catch { /* Cache facultatif. */ }
+    } catch { /* Les fiches indisponibles restent sans version. */ }
+    resolvedCount += batch.length; renderContent();
+  }
+  resolving = false; renderContent();
+}
+async function refresh(force = false) {
+  if (refreshing) { if (force) refreshQueued = true; return; }
+  refreshing = true;
+  inventoryState = 'loading'; updateState = 'loading'; inventoryError = ''; updateError = '';
+  apps = []; catalog = []; updates = []; appCatalog.clear(); render();
+  try {
+    if (!desktop) throw new Error('L’inventaire nécessite VersionHub sur Windows.');
+    const [, catalogReady] = await Promise.all([
+      (async () => {
+        try { apps = await invoke<InstalledApp[]>('scan_inventory'); inventoryState = 'done'; }
+        catch (e) { inventoryState = 'error'; inventoryError = String(e); }
+      })(),
+      (async () => {
+        try { catalog = await invoke<CatalogApp[]>('scan_catalog'); updateState = 'done'; return true; }
+        catch (e) { updateState = 'error'; updateError = String(e); return false; }
+      })()
+    ]);
+    reconcileInventory(); render();
+    if (catalogReady) await resolveCatalog(force);
+  } catch (e) {
+    inventoryState = 'error'; updateState = 'error'; inventoryError = String(e); updateError = String(e); render();
+  } finally {
+    refreshing = false;
+    if (refreshQueued) { refreshQueued = false; void refresh(true); }
+  }
 }
 async function checkRelease() {
   if (releaseState === 'loading') return;
@@ -170,7 +250,7 @@ async function installPackage(id: string) {
     await invoke('install_update',{ packageId: u.packageId, source: u.source });
     delete data.plans[id]; record(u.name,'Mise à jour installée · '+u.latest);
     notify('Mise à jour terminée.');
-    await refresh();
+    await refresh(true);
   } catch (e) { modal('Installation interrompue','<p>'+esc(String(e))+'</p>'+button('close','Fermer','close')); }
   finally { busy = false; }
 }
@@ -188,7 +268,7 @@ document.addEventListener('click', e => {
   if (!b) return;
   const action = b.dataset.action; const id = b.dataset.id || '';
   if (action === 'nav') navigate(id as Page);
-  else if (action === 'refresh') void refresh();
+  else if (action === 'refresh') void refresh(true);
   else if (action === 'close') closeDialog();
   else if (action === 'check-release') void checkRelease();
   else if (action === 'install') {

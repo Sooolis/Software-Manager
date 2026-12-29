@@ -1,5 +1,7 @@
 export type InstalledApp = { id: string; name: string; version: string; publisher: string };
 export type NativeUpdate = { name: string; packageId: string; current: string; latest: string; source: string };
+export type CatalogApp = { name: string; packageId: string; current: string; latest: string | null; source: string; updateAvailable: boolean };
+export type ResolvedVersion = { packageId: string; source: string; latest: string | null };
 export type UpdateInfo = { version: string; current: string; available: boolean; releaseUrl: string };
 export type EventItem = { id: string; appName: string; detail: string; date: string };
 export type Store = { events: EventItem[]; plans: Record<string,string>; workspace: string };

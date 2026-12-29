@@ -1,6 +1,6 @@
 [package]
 name = "software_manager"
-version = "0.2.0"
+version = "0.2.1"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 semver = "1"
+unicode-width = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
