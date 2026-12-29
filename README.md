@@ -1,41 +1,33 @@
 # VersionHub
 
-Téléchargement de l’installateur Windows dans les [releases GitHub](https://github.com/Sooolis/Software-Manager/releases).
+Gestionnaire de logiciels Windows avec inventaire local et suivi des mises à jour.
 
-## Publication
+[**Télécharger la dernière version Windows**](https://github.com/Sooolis/Software-Manager/releases/latest)
 
-Un tag de version, par exemple `v0.1.1`, déclenche GitHub Actions. Le workflow compile l’installateur NSIS Windows et l’ajoute à la release correspondante. Le numéro doit correspondre aux versions de `package.json`, `src-tauri/Cargo.toml` et `src-tauri/tauri.conf.json`.
+## Fonctionnement
 
-Application de bureau Tauri pour suivre les versions des logiciels sous Windows.
+- L’inventaire est lu dans les entrées de désinstallation Windows, pour l’utilisateur et la machine. Certaines applications Microsoft Store ou portables peuvent ne pas y figurer.
+- WinGet recherche les mises à jour qu’il connaît. Les versions disponibles sont rapprochées de l’inventaire par nom. « Non signalée » signifie qu’aucune mise à jour correspondante n’a été trouvée.
+- Les mises à jour des logiciels sont lancées individuellement après confirmation. Les dates planifiées servent de rappel dans l’application.
+- VersionHub vérifie la dernière release GitHub au démarrage. Depuis les paramètres ou le bandeau de notification, vous pouvez télécharger et lancer l’installateur Windows x64. VersionHub se ferme pour permettre l’installation.
+- L’historique et les dates sont conservés localement. Les anciennes données de démonstration sont écartées lors de la migration.
 
-## Démarrage
+L’installateur n’est pas signé. Windows peut afficher un avertissement lors de son lancement. Les versions antérieures à 0.2.0 doivent être mises à niveau manuellement une première fois.
 
-Prérequis de développement : Node.js, Rust et les prérequis Tauri pour Windows. WinGet doit être installé pour la détection et les mises à niveau Windows.
+## Développement
+
+Prérequis de développement : Node.js, Rust, prérequis Tauri pour Windows et WinGet.
 
 ~~~powershell
-npm.cmd install
+npm.cmd ci
 npm.cmd run tauri dev
 ~~~
-
-Pour produire une version distribuable :
-
-~~~powershell
-npm.cmd run tauri build
-~~~
-
-## Utilisation
-
-Le tableau de bord démarre avec un inventaire de démonstration modifiable. Dans **Applications**, ajoutez ou modifiez les versions et les dates prévues. Dans **Mises à jour**, sélectionnez **Rechercher** pour interroger WinGet. Les résultats proviennent de WinGet et peuvent être mis à niveau individuellement après confirmation. Windows peut demander une autorisation supplémentaire.
-
-Le suivi manuel et les résultats WinGet sont indépendants. Après une installation, vous pouvez marquer l’entrée correspondante comme étant à jour dans l’inventaire. L’historique conserve les modifications et les installations réussies. Les données sont stockées dans le stockage local de l’application. Les paramètres permettent un export JSON ou l’effacement de l’inventaire et de l’historique.
-
-## Vérifications
 
 ~~~powershell
 npm.cmd run build
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 ~~~
 
-La version web permet de consulter et modifier le suivi local. Les commandes WinGet nécessitent l’application Tauri sous Windows. La lecture des résultats dépend du format de tableau produit par WinGet. Les conditions WinGet ne sont pas acceptées automatiquement. Si WinGet exige une acceptation, ouvrez WinGet directement pour consulter les conditions.
+## Publication
 
-Le serveur de développement utilise le port 1422.
+Un tag correspondant aux versions de package.json, src-tauri/Cargo.toml et src-tauri/tauri.conf.json déclenche le workflow Windows. GitHub Actions compile l’installateur NSIS x64 et l’ajoute à la release. Le format du fichier VersionHub_VERSION_x64-setup.exe est utilisé par la mise à jour intégrée.

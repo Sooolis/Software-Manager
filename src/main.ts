@@ -1,11 +1,11 @@
-import { icon } from './icons';
 import { invoke } from '@tauri-apps/api/core';
+import { version as appVersion } from '../package.json';
+import { icon } from './icons';
 import { illustration } from './art';
-import { readStore, saveStore, status, labels, categories, colors, uid, escapeHtml as esc, dateLabel } from './store';
-import type { AppItem } from './store';
+import { readStore, saveStore, esc, uid, dateLabel } from './store';
+import type { InstalledApp, NativeUpdate, UpdateInfo } from './store';
 
 type Page = 'overview' | 'apps' | 'updates' | 'history' | 'settings';
-type Filter = 'all' | 'current' | 'pending' | 'planned';
 const nav: { id: Page; label: string; icon: string }[] = [
   { id: 'overview', label: 'Vue d’ensemble', icon: 'grid' },
   { id: 'apps', label: 'Applications', icon: 'layers' },
@@ -13,245 +13,210 @@ const nav: { id: Page; label: string; icon: string }[] = [
   { id: 'history', label: 'Historique', icon: 'history' },
   { id: 'settings', label: 'Paramètres', icon: 'settings' }
 ];
-let data = readStore();
-let page: Page = 'overview';
-let filter: Filter = 'all';
-let query = '';
-let toastTimer = 0;
-type NativeUpdate = { name: string; packageId: string; current: string; latest: string; source: string };
-let detected: NativeUpdate[] = [];
-let scanState: 'idle' | 'loading' | 'done' | 'error' = 'idle';
-let scanError = '';
-let installing = false;
-const desktop = '__TAURI_INTERNALS__' in window;
 const root = document.querySelector<HTMLDivElement>('#app')!;
 const overlay = document.querySelector<HTMLDivElement>('#overlay')!;
-const btn = (action: string, label: string, glyph: string, cls = 'button secondary', id = '') =>
-  '<button class="'+cls+'" data-action="'+action+'" data-id="'+esc(id)+'">'+icon(glyph, 18)+label+'</button>';
-
+const desktop = '__TAURI_INTERNALS__' in window;
+const data = readStore();
+let page: Page = 'overview';
+let query = '';
+let apps: InstalledApp[] = [];
+let updates: NativeUpdate[] = [];
+let inventoryState: 'loading' | 'done' | 'error' = 'loading';
+let updateState: 'loading' | 'done' | 'error' = 'loading';
+let inventoryError = '';
+let updateError = '';
+let release: UpdateInfo | null = null;
+let releaseState: 'idle' | 'loading' | 'done' | 'error' = 'idle';
+let releaseError = '';
+let busy = false;
+let timer = 0;
+const button = (action: string, label: string, glyph: string, cls = 'button secondary', id = '') =>
+  '<button type="button" class="'+cls+'" data-action="'+action+'" data-id="'+esc(id)+'">'+icon(glyph,18)+label+'</button>';
 function notify(message: string) {
   const toast = document.querySelector<HTMLElement>('#toast')!;
-  toast.textContent = message;
-  toast.classList.add('visible');
-  window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => toast.classList.remove('visible'), 3200);
+  toast.textContent = message; toast.classList.add('visible');
+  window.clearTimeout(timer); timer = window.setTimeout(() => toast.classList.remove('visible'), 3500);
 }
-function persist() {
+function save() {
   try { saveStore(data); } catch { notify('Stockage local indisponible.'); }
 }
 function record(name: string, detail: string) {
-  data.events.unshift({ id: uid(), appName: name, detail, date: new Date().toISOString() });
+  data.events.unshift({ id: uid(), appName: name, detail, date: new Date().toISOString() }); save();
 }
-function go(next: Page, nextFilter: Filter = 'all') {
-  page = next; filter = nextFilter; query = ''; render();
-}
+function navigate(next: Page) { page = next; query = ''; render(); }
 function render() {
-  const pending = data.apps.filter(a => status(a) !== 'current').length;
-  const title = nav.find(n => n.id === page)!.label;
-  root.innerHTML = '<div class="shell"><aside class="sidebar">' +
-    '<div class="brand"><div class="brand-mark">'+icon('layers', 26)+'</div><div><strong>VersionHub</strong><small>Gestion des logiciels</small></div></div>' +
-    '<div class="nav-caption">ESPACE DE TRAVAIL</div><nav aria-label="Navigation principale">' +
-    nav.slice(0,4).map(n => '<button class="nav-item '+(page === n.id ? 'active' : '')+'" data-action="nav" data-id="'+n.id+'" '+(page === n.id ? 'aria-current="page"' : '')+'>'+icon(n.icon)+'<span>'+n.label+'</span>'+(n.id === 'updates' && pending ? '<b class="nav-count">'+pending+'</b>' : '')+'</button>').join('') +
-    '</nav><div class="side-bottom"><button class="nav-item '+(page === 'settings' ? 'active' : '')+'" data-action="nav" data-id="settings">'+icon('settings')+'<span>Paramètres</span></button>' +
-    '<div class="workspace"><div class="workspace-icon">'+icon('monitor', 20)+'</div><div><strong>'+esc(data.workspace)+'</strong><small><i></i> Espace local</small></div></div></div></aside>' +
-    '<div class="main-wrap"><header class="topbar"><div class="breadcrumb"><span>Espace de travail</span><em>/</em><strong>'+title+'</strong></div>' +
-    '<label class="search">'+icon('search', 18)+'<input id="search" type="search" placeholder="Rechercher une application…" value="'+esc(query)+'" aria-label="Rechercher une application"/><kbd>/</kbd></label></header>' +
-    '<main id="content"></main></div></div>';
+  root.innerHTML = '<div class="shell"><aside class="sidebar"><div class="brand"><div class="brand-mark">'+icon('layers',26)+'</div><div><strong>VersionHub</strong><small>Gestion des logiciels</small></div></div>'+
+    '<div class="nav-caption">ESPACE DE TRAVAIL</div><nav aria-label="Navigation principale">'+nav.slice(0,4).map(n =>
+      '<button class="nav-item '+(page === n.id ? 'active' : '')+'" data-action="nav" data-id="'+n.id+'" aria-label="'+n.label+'">'+icon(n.icon)+'<span>'+n.label+'</span>'+
+      (n.id === 'updates' && updates.length ? '<b class="nav-count">'+updates.length+'</b>' : '')+'</button>').join('')+
+    '</nav><div class="side-bottom"><button class="nav-item '+(page === 'settings' ? 'active' : '')+'" data-action="nav" data-id="settings" aria-label="Paramètres">'+icon('settings')+'<span>Paramètres</span></button>'+
+    '<div class="workspace"><div class="workspace-icon">'+icon('monitor')+'</div><div><strong>'+esc(data.workspace)+'</strong><small><i></i> Espace local</small></div></div></div></aside>'+
+    '<div class="main-wrap"><header class="topbar"><div class="breadcrumb"><span>Espace de travail</span><em>/</em><strong>'+nav.find(n => n.id === page)!.label+'</strong></div>'+
+    '<div class="top-actions"><label class="search">'+icon('search',18)+'<input id="search" type="search" placeholder="Rechercher une application…" value="'+esc(query)+'" aria-label="Rechercher une application"/><kbd>/</kbd></label>'+
+    '<button class="icon-button release-indicator" data-action="nav" data-id="settings" title="Mise à jour de VersionHub" aria-label="Mise à jour de VersionHub">'+icon('refresh')+(release?.available ? '<i></i>' : '')+'</button></div></header><main id="content"></main></div></div>';
   renderContent();
   root.querySelector<HTMLInputElement>('#search')!.addEventListener('input', e => {
-    query = (e.target as HTMLInputElement).value;
-    if (page === 'settings') {
-      page = 'apps'; filter = 'all'; render();
-      root.querySelector<HTMLInputElement>('#search')?.focus();
-      return;
-    }
-    renderContent();
+    query = (e.target as HTMLInputElement).value; renderContent();
   });
 }
-function appIcon(a: AppItem) {
-  const color = colors.includes(a.color) ? a.color : 'slate';
-  const initials = a.name.trim().split(/\s+/).slice(0,2).map(s => s[0] || '').join('').toUpperCase();
+function matchUpdate(a: InstalledApp) {
+  return updates.find(u => u.name.trim().toLocaleLowerCase() === a.name.trim().toLocaleLowerCase());
+}
+function appIcon(name: string) {
+  const colors = ['violet','blue','orange','teal','pink','slate'];
+  const color = colors[Array.from(name).reduce((n,c) => n+c.charCodeAt(0),0)%colors.length];
+  const initials = name.trim().split(/\s+/).slice(0,2).map(s => s[0] || '').join('').toUpperCase();
   return '<span class="app-icon '+color+'">'+esc(initials)+'</span>';
 }
-function badge(a: AppItem) {
-  const s = status(a);
-  return '<span class="badge '+s+'"><i></i>'+labels[s]+'</span>';
+function inventoryTable(list: InstalledApp[]) {
+  if (inventoryState === 'loading') return '<div class="empty">Lecture de l’inventaire Windows…</div>';
+  if (inventoryState === 'error') return '<div class="native-note">'+esc(inventoryError)+'</div>';
+  if (!list.length) return '<div class="empty">'+icon('box',28)+'<strong>Aucune application trouvée</strong></div>';
+  return '<div class="table-scroll"><table><thead><tr><th>Application</th><th>Version installée</th><th>Dernière version</th><th>Statut</th></tr></thead><tbody>'+
+    list.map(a => {
+      const u = matchUpdate(a);
+      return '<tr><td><div class="app-cell">'+appIcon(a.name)+'<div><strong>'+esc(a.name)+'</strong><small>'+esc(a.publisher || 'Éditeur non renseigné')+'</small></div></div></td>'+
+        '<td><span class="version">'+esc(a.version || '—')+'</span></td><td><span class="version">'+esc(u?.latest || '—')+'</span></td>'+
+        '<td>'+(u ? '<span class="badge pending"><i></i>Disponible</span>' : '<span class="badge neutral"><i></i>'+(updateState === 'done' ? 'Non signalée' : 'À vérifier')+'</span>')+'</td></tr>';
+    }).join('')+'</tbody></table></div>';
 }
-function table(items: AppItem[], compact = false) {
-  if (!items.length) return '<div class="empty">'+icon('box', 28)+'<strong>Aucune application à afficher</strong><span>Ajoutez une application ou modifiez vos filtres.</span></div>';
-  return '<div class="table-scroll"><table><thead><tr><th>Application</th><th>Version installée</th><th>Dernière version</th><th>Statut</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>' +
-    items.map(a => '<tr><td><div class="app-cell">'+appIcon(a)+'<div><strong>'+esc(a.name)+'</strong><small>'+esc(a.category)+(a.demo ? ' · Exemple' : '')+'</small></div></div></td>' +
-      '<td><span class="version">'+esc(a.current)+'</span></td><td><span class="version">'+esc(a.latest)+'</span></td><td>'+badge(a)+(a.planned && status(a) === 'planned' && !compact ? '<small class="planned-date">'+dateLabel(a.planned)+'</small>' : '')+'</td>' +
-      '<td><button class="icon-button" data-action="edit" data-id="'+esc(a.id)+'" aria-label="Modifier '+esc(a.name)+'" title="Modifier">'+icon('more')+'</button></td></tr>').join('') +
-    '</tbody></table></div>';
-}
-function filtered() {
-  return data.apps.filter(a => (page !== 'updates' || status(a) !== 'current') &&
-    (filter === 'all' || status(a) === filter) &&
-    (a.name+' '+a.category).toLocaleLowerCase('fr').includes(query.toLocaleLowerCase('fr').trim()));
-}
-function nativePanel() {
-  const rows = detected.filter(a => a.name.toLowerCase().includes(query.toLowerCase()));
-  return '<section class="panel native-panel"><div class="panel-heading"><div><h2>Détection Windows</h2><p>Rechercher les mises à jour proposées par WinGet.</p></div>' +
-    (scanState === 'loading' ? '<span class="result-count">Recherche en cours…</span>' : btn('scan','Rechercher','refresh','button secondary')) + '</div>' +
-    (scanState === 'error' ? '<div class="native-note">'+esc(scanError)+'</div>' : '') +
-    (scanState === 'done' && !rows.length ? '<div class="native-note">Aucune mise à jour détectée pour cette recherche.</div>' : '') +
-    (rows.length ? '<div class="native-list">'+rows.map(a => '<div class="native-row"><div><strong>'+esc(a.name)+'</strong><small>'+esc(a.current)+' → '+esc(a.latest)+' · '+esc(a.source)+'</small></div>' +
-      btn('install-prompt','Installer','download','button secondary',String(detected.indexOf(a)))+'</div>').join('')+'</div>' : '') + '</section>';
-}
-async function scanNative() {
-  if (!desktop) { scanState = 'error'; scanError = 'La détection WinGet nécessite l’application de bureau sous Windows.'; renderContent(); return; }
-  if (scanState === 'loading' || installing) return;
-  scanState = 'loading'; scanError = ''; detected = []; renderContent();
-  try { detected = await invoke<NativeUpdate[]>('scan_updates'); scanState = 'done'; }
-  catch (error) { scanState = 'error'; scanError = String(error) || 'La recherche a échoué.'; }
-  if (page === 'updates') renderContent();
-}
-async function installNative(index: number) {
-  const item = detected[index];
-  if (!item || installing) return;
-  installing = true; closeDialog(); notify('Installation en cours : '+item.name);
-  try {
-    await invoke('install_update', { packageId: item.packageId, source: item.source });
-    detected = detected.filter(a => a !== item);
-    record(item.name, 'Mise à jour WinGet terminée · '+item.latest);
-    persist(); notify('Mise à jour terminée : '+item.name);
-  } catch (error) {
-    dialog('<div class="dialog-head"><h2>Installation interrompue</h2><button class="icon-button" data-action="close" aria-label="Fermer">'+icon('close')+'</button></div><p>'+esc(String(error))+'</p><div class="dialog-actions">'+btn('close','Fermer','close')+'</div>');
-  } finally { installing = false; if (page === 'updates') renderContent(); }
+function heading(eyebrow: string, title: string, description: string, action = '') {
+  return '<div class="page-heading"><div><div class="eyebrow">'+eyebrow+'</div><h1>'+title+'</h1><p>'+description+'</p></div>'+action+'</div>';
 }
 function renderContent() {
   const el = document.querySelector<HTMLElement>('#content')!;
-  const pending = data.apps.filter(a => status(a) !== 'current').length;
-  const current = data.apps.length - pending;
+  const term = query.trim().toLocaleLowerCase('fr');
+  const filtered = apps.filter(a => (a.name+' '+a.publisher).toLocaleLowerCase('fr').includes(term));
+  const refresh = button('refresh','Actualiser','refresh');
   if (page === 'overview') {
     const stats = [
-      { label: 'Applications suivies', value: data.apps.length, icon: 'box', color: 'violet', sub: 'Dans votre espace', target: 'apps' },
-      { label: 'Mises à jour', value: pending, icon: 'refresh', color: 'amber', sub: 'À traiter', target: 'updates' },
-      { label: 'Applications à jour', value: current, icon: 'check', color: 'green', sub: 'Versions synchronisées', target: 'current' }
+      { label: 'Applications installées', value: inventoryState === 'done' ? apps.length : '—', glyph: 'box', color: 'violet', sub: 'Inventaire Windows', target: 'apps' },
+      { label: 'Mises à jour', value: updateState === 'done' ? updates.length : '—', glyph: 'refresh', color: 'amber', sub: 'Signalées par WinGet', target: 'updates' },
+      { label: 'Mises à jour planifiées', value: Object.keys(data.plans).filter(k => updates.some(u => u.packageId === k)).length, glyph: 'clock', color: 'green', sub: 'Dates enregistrées', target: 'updates' }
     ];
-    const items = filtered();
-    el.innerHTML = '<div class="page-heading"><div><div class="eyebrow">CENTRE DE GESTION</div><h1>Tableau de bord</h1><p>Une vue claire de vos applications et de leurs versions.</p></div>' +
-      btn('add', 'Ajouter une application', 'plus', 'button primary')+'</div>' +
-      '<section class="hero"><div class="hero-copy"><div class="hero-tag"><i></i> SUIVI DES VERSIONS</div><h2>Gardez vos logiciels à jour.</h2><p>Retrouvez les versions disponibles et planifiez vos prochaines mises à jour.</p>' +
-      btn('show-updates', 'Voir les mises à jour', 'arrow', 'button hero-button')+'</div>'+illustration+'</section>' +
-      '<section class="stats" aria-label="Résumé">' + stats.map(s => '<button class="stat-card" data-action="stat" data-id="'+s.target+'"><div class="stat-top"><span class="stat-icon '+s.color+'">'+icon(s.icon, 22)+'</span><span class="stat-arrow">'+icon('arrow', 16)+'</span></div><div class="stat-value">'+s.value+'</div><strong>'+s.label+'</strong><small>'+s.sub+'</small></button>').join('')+'</section>' +
-      '<section class="panel"><div class="panel-heading"><div><h2>Applications récentes</h2><p>'+(data.apps.some(a => a.demo) ? 'Inventaire local avec des exemples modifiables.' : 'Versions et statuts de votre inventaire.')+'</p></div>' +
-      btn('all-apps', 'Tout voir', 'arrow', 'button text-button')+'</div>'+table(items.slice(0,5), true)+'</section>';
-  } else if (page === 'apps' || page === 'updates') {
-    const updatePage = page === 'updates';
-    const choices: Filter[] = updatePage ? ['all','pending','planned'] : ['all','current','pending','planned'];
-    const names: Record<Filter,string> = { all: 'Tous', current: 'À jour', pending: 'Disponible', planned: 'Planifiée' };
-    el.innerHTML = '<div class="page-heading"><div><div class="eyebrow">ESPACE DE TRAVAIL</div><h1>'+(updatePage ? 'Mises à jour' : 'Applications')+'</h1><p>'+(updatePage ? 'Suivez les versions disponibles et planifiez leur installation.' : 'Gérez les applications et leurs versions enregistrées.')+'</p></div>'+
-      btn('add','Ajouter une application','plus','button primary')+'</div>'+(updatePage ? nativePanel() : '')+'<section class="panel"><div class="filter-bar"><div class="tabs">'+
-      choices.map(f => '<button class="tab '+(filter === f ? 'selected' : '')+'" data-action="filter" data-id="'+f+'">'+names[f]+'</button>').join('')+
-      '</div><span class="result-count">'+filtered().length+' résultat(s)</span></div>'+table(filtered())+'</section>';
+    el.innerHTML = heading('CENTRE DE GESTION','Tableau de bord','Votre inventaire réel et les mises à jour disponibles.',refresh)+
+      (release?.available ? '<section class="panel update-banner"><div><strong>VersionHub '+esc(release.version)+' est disponible</strong><p>Une nouvelle release est publiée sur GitHub.</p></div>'+button('self-install','Mettre à jour','download','button primary')+'</section>' : '')+
+      '<section class="hero"><div class="hero-copy"><div class="hero-tag"><i></i> SUIVI DES VERSIONS</div><h2>Vos logiciels, en un seul endroit.</h2><p>Consultez les applications installées et les mises à jour proposées par WinGet.</p>'+
+      button('nav','Voir les mises à jour','arrow','button hero-button','updates')+'</div>'+illustration+'</section>'+
+      '<section class="stats">'+stats.map(s => '<button class="stat-card" data-action="nav" data-id="'+s.target+'"><div class="stat-top"><span class="stat-icon '+s.color+'">'+icon(s.glyph,22)+'</span><span class="stat-arrow">'+icon('arrow',16)+'</span></div><div class="stat-value">'+s.value+'</div><strong>'+s.label+'</strong><small>'+s.sub+'</small></button>').join('')+'</section>'+
+      '<section class="panel"><div class="panel-heading"><div><h2>Applications installées</h2><p>Inventaire détecté sur ce PC.</p></div>'+button('nav','Tout voir','arrow','button text-button','apps')+'</div>'+inventoryTable(filtered.slice(0,5))+'</section>';
+  } else if (page === 'apps') {
+    el.innerHTML = heading('INVENTAIRE','Applications','Applications enregistrées dans Windows sur ce PC.',refresh)+
+      '<section class="panel"><div class="panel-heading"><div><h2>Inventaire Windows</h2><p>'+filtered.length+' application(s) affichée(s).</p></div></div>'+inventoryTable(filtered)+'</section>';
+  } else if (page === 'updates') {
+    const list = updates.filter(u => u.name.toLocaleLowerCase('fr').includes(term));
+    el.innerHTML = heading('VERSIONS','Mises à jour','Versions disponibles selon WinGet.',refresh)+
+      '<section class="panel"><div class="panel-heading"><div><h2>Disponibles sur ce PC</h2><p>Installation individuelle via WinGet.</p></div></div>'+
+      (updateState === 'loading' ? '<div class="empty">Recherche des mises à jour…</div>' :
+       updateState === 'error' ? '<div class="native-note">'+esc(updateError)+'</div>' :
+       !list.length ? '<div class="empty">'+icon('check',28)+'<strong>Aucune mise à jour signalée</strong></div>' :
+       '<div class="native-list">'+list.map(u => '<div class="native-row"><div class="app-cell">'+appIcon(u.name)+'<div><strong>'+esc(u.name)+'</strong><small>'+esc(u.current)+' → '+esc(u.latest)+(data.plans[u.packageId] ? ' · Prévue le '+dateLabel(data.plans[u.packageId]) : '')+'</small></div></div>'+
+        '<div class="actions inline">'+button('plan','Planifier','clock','button secondary',u.packageId)+button('install','Installer','download','button primary',u.packageId)+'</div></div>').join('')+'</div>')+'</section>';
   } else if (page === 'history') {
-    const events = data.events.filter(e => (e.appName+' '+e.detail).toLowerCase().includes(query.toLowerCase()));
-    el.innerHTML = '<div class="page-heading"><div><div class="eyebrow">JOURNAL</div><h1>Historique</h1><p>Les modifications enregistrées dans votre espace.</p></div></div><section class="panel"><div class="panel-heading"><div><h2>Activité récente</h2><p>Événements classés du plus récent au plus ancien.</p></div></div>'+
-      (events.length ? '<div class="event-list">'+events.map(e => '<div class="event"><span class="stat-icon violet">'+icon('history')+'</span><div><strong>'+esc(e.appName)+'</strong><p>'+esc(e.detail)+'</p></div><time>'+dateLabel(e.date,true)+'</time></div>').join('')+'</div>' : '<div class="empty">Aucun événement enregistré.</div>')+'</section>';
+    const events = data.events.filter(e => (e.appName+' '+e.detail).toLowerCase().includes(term));
+    el.innerHTML = heading('JOURNAL','Historique','Actions enregistrées sur ce PC.')+'<section class="panel"><div class="panel-heading"><h2>Activité récente</h2></div>'+
+      (events.length ? '<div class="event-list">'+events.map(e => '<div class="event"><span class="stat-icon violet">'+icon('history')+'</span><div><strong>'+esc(e.appName)+'</strong><p>'+esc(e.detail)+'</p></div><time>'+dateLabel(e.date)+'</time></div>').join('')+'</div>' : '<div class="empty">Aucune activité enregistrée.</div>')+'</section>';
   } else {
-    el.innerHTML = '<div class="page-heading"><div><div class="eyebrow">CONFIGURATION</div><h1>Paramètres</h1><p>Personnalisez votre espace local et vos données.</p></div></div>'+
-      '<section class="panel settings-panel"><h2>Espace de travail</h2><form id="settings-form"><label>Nom de l’espace<input name="workspace" required maxlength="45" value="'+esc(data.workspace)+'"/></label><button class="button primary" type="submit">Enregistrer</button></form></section>'+
-      '<section class="panel settings-panel"><h2>Données locales</h2><p>Exportez votre inventaire et votre historique au format JSON.</p><div class="actions">'+btn('export','Exporter les données','download')+btn('clear','Effacer les données','trash','button danger')+'</div></section>';
+    el.innerHTML = heading('CONFIGURATION','Paramètres','Gérez votre espace et VersionHub.')+
+      '<section class="panel settings-panel"><h2>VersionHub</h2><p>Version installée '+esc(appVersion)+' · Mises à jour depuis GitHub.</p>'+
+      '<div class="actions">'+button('check-release',releaseState === 'loading' ? 'Vérification…' : 'Vérifier sur GitHub','refresh')+
+      (release?.available ? button('self-install','Installer '+esc(release.version),'download','button primary') : '')+'</div>'+
+      (releaseState === 'error' ? '<p class="inline-error">'+esc(releaseError)+'</p>' :
+       releaseState === 'done' && release ? '<p>'+(release.available ? 'Nouvelle version disponible.' : 'VersionHub est à jour.')+'</p>' : '')+'</section>'+
+      '<section class="panel settings-panel"><h2>Espace local</h2><form id="settings-form"><label>Nom de l’espace<input name="workspace" required maxlength="45" value="'+esc(data.workspace)+'"/></label><button class="button primary">Enregistrer</button></form></section>';
   }
 }
-
-function closeDialog() {
-  overlay.querySelector('dialog')?.close();
-  overlay.innerHTML = '';
+async function refresh() {
+  inventoryState = 'loading'; updateState = 'loading'; inventoryError = ''; updateError = ''; render();
+  await Promise.all([
+    (async () => {
+      try {
+        if (!desktop) throw new Error('L’inventaire nécessite VersionHub sur Windows.');
+        apps = await invoke<InstalledApp[]>('scan_inventory'); inventoryState = 'done';
+      } catch (e) { inventoryState = 'error'; inventoryError = String(e); }
+      renderContent();
+    })(),
+    (async () => {
+      try {
+        if (!desktop) throw new Error('WinGet nécessite l’application de bureau Windows.');
+        updates = await invoke<NativeUpdate[]>('scan_updates'); updateState = 'done';
+      } catch (e) { updateState = 'error'; updateError = String(e); updates = []; }
+      render();
+    })()
+  ]);
 }
-function dialog(content: string) {
+async function checkRelease() {
+  if (releaseState === 'loading') return;
+  releaseState = 'loading'; if (page === 'settings') renderContent();
+  try {
+    if (!desktop) throw new Error('La mise à jour nécessite l’application de bureau.');
+    release = await invoke<UpdateInfo>('check_app_update'); releaseState = 'done';
+  } catch (e) { releaseState = 'error'; releaseError = String(e); }
+  render();
+}
+function closeDialog() { overlay.querySelector('dialog')?.close(); overlay.innerHTML = ''; }
+function modal(title: string, content: string) {
   closeDialog();
-  overlay.innerHTML = '<dialog class="dialog">'+content+'</dialog>';
+  overlay.innerHTML = '<dialog class="dialog"><div class="dialog-head"><h2>'+esc(title)+'</h2><button class="icon-button" data-action="close" aria-label="Fermer">'+icon('close')+'</button></div>'+content+'</dialog>';
   const d = overlay.querySelector('dialog')!;
   d.addEventListener('close', () => { if (overlay.contains(d)) overlay.innerHTML = ''; });
   d.showModal();
 }
-function editApp(id = '') {
-  const app = data.apps.find(a => a.id === id);
-  const a: AppItem = app || { id: uid(), name: '', category: categories[0], current: '', latest: '', planned: '', color: 'violet' };
-  dialog('<div class="dialog-head"><div><div class="eyebrow">APPLICATION</div><h2>'+(app ? 'Modifier l’application' : 'Ajouter une application')+'</h2></div><button class="icon-button" data-action="close" aria-label="Fermer">'+icon('close')+'</button></div>'+
-    '<form id="app-form" data-id="'+esc(a.id)+'"><label>Nom de l’application<input name="name" required maxlength="70" value="'+esc(a.name)+'" placeholder="Ex. Blender"/></label>'+
-    '<label>Catégorie<select name="category">'+categories.map(c => '<option '+(c === a.category ? 'selected' : '')+'>'+c+'</option>').join('')+'</select></label>'+
-    '<div class="form-row"><label>Version installée<input name="current" required maxlength="40" value="'+esc(a.current)+'" placeholder="Ex. 1.0"/></label>'+
-    '<label>Dernière version<input name="latest" required maxlength="40" value="'+esc(a.latest)+'" placeholder="Ex. 1.1"/></label></div>'+
-    '<label>Date prévue <span class="optional">facultatif</span><input type="date" name="planned" value="'+esc(a.planned)+'"/></label>'+
-    '<label>Couleur<select name="color">'+colors.map((c,i) => '<option value="'+c+'" '+(a.color === c ? 'selected' : '')+'>'+['Violet','Bleu','Orange','Turquoise','Rose','Ardoise'][i]+'</option>').join('')+'</select></label>'+
-    '<div class="dialog-actions">'+(app ? btn('delete','Supprimer','trash','button danger',a.id) : '')+
-    (app && status(app) !== 'current' ? btn('complete','Marquer à jour','check','button secondary',a.id) : '')+
-    '<button type="submit" class="button primary">Enregistrer</button></div></form>');
-  overlay.querySelector<HTMLButtonElement>('[data-action="delete"]')?.setAttribute('type','button');
-  overlay.querySelector<HTMLButtonElement>('[data-action="complete"]')?.setAttribute('type','button');
+async function installPackage(id: string) {
+  const u = updates.find(x => x.packageId === id);
+  if (!u || busy) return;
+  busy = true; closeDialog(); notify('Installation en cours : '+u.name);
+  try {
+    await invoke('install_update',{ packageId: u.packageId, source: u.source });
+    delete data.plans[id]; record(u.name,'Mise à jour installée · '+u.latest);
+    notify('Mise à jour terminée.');
+    await refresh();
+  } catch (e) { modal('Installation interrompue','<p>'+esc(String(e))+'</p>'+button('close','Fermer','close')); }
+  finally { busy = false; }
 }
-function confirmAction(title: string, message: string, action: string, id = '') {
-  dialog('<div class="dialog-head"><h2>'+title+'</h2><button class="icon-button" data-action="close" aria-label="Fermer">'+icon('close')+'</button></div><p>'+message+'</p><div class="dialog-actions">'+
-    btn('close','Annuler','close')+btn(action,'Confirmer','trash','button danger',id)+'</div>');
+async function installSelf() {
+  if (busy) return;
+  busy = true; closeDialog(); notify('Téléchargement de VersionHub en cours…');
+  try {
+    record('VersionHub','Installation de la nouvelle version demandée');
+    await invoke('install_app_update');
+  } catch (e) { modal('Mise à jour interrompue','<p>'+esc(String(e))+'</p>'+button('close','Fermer','close')); }
+  finally { busy = false; }
 }
 document.addEventListener('click', e => {
   const b = (e.target as Element).closest<HTMLButtonElement>('button[data-action]');
   if (!b) return;
-  const action = b.dataset.action;
-  const id = b.dataset.id || '';
-  if (action === 'nav') go(id as Page);
-  else if (action === 'show-updates') go('updates');
-  else if (action === 'all-apps') go('apps');
-  else if (action === 'stat') {
-    if (id === 'current') go('apps','current');
-    else go(id as Page);
-  }
-  else if (action === 'filter') { filter = id as Filter; renderContent(); }
-  else if (action === 'add') editApp();
-  else if (action === 'scan') void scanNative();
-  else if (action === 'install-prompt') {
-    const item = detected[Number(id)];
-    if (item && !installing) dialog('<div class="dialog-head"><h2>Installer la mise à jour ?</h2><button class="icon-button" data-action="close" aria-label="Fermer">'+icon('close')+'</button></div><p>'+esc(item.name)+' sera mis à jour vers '+esc(item.latest)+' via WinGet. Une demande d’autorisation Windows peut apparaître.</p><div class="dialog-actions">'+btn('close','Annuler','close')+btn('install-confirm','Installer','download','button primary',id)+'</div>');
-  }
-  else if (action === 'install-confirm') void installNative(Number(id));
-  else if (action === 'edit') editApp(id);
+  const action = b.dataset.action; const id = b.dataset.id || '';
+  if (action === 'nav') navigate(id as Page);
+  else if (action === 'refresh') void refresh();
   else if (action === 'close') closeDialog();
-  else if (action === 'delete') confirmAction('Supprimer l’application ?', 'Cette application sera retirée de votre inventaire.', 'confirm-delete', id);
-  else if (action === 'confirm-delete') {
-    const a = data.apps.find(x => x.id === id);
-    if (a) { data.apps = data.apps.filter(x => x.id !== id); record(a.name,'Application supprimée'); persist(); }
-    closeDialog(); render(); notify('Application supprimée.');
-  }
-  else if (action === 'complete') {
-    const a = data.apps.find(x => x.id === id);
-    if (a) { a.current = a.latest; a.planned = ''; record(a.name,'Version '+a.current+' marquée à jour'); persist(); }
-    closeDialog(); render(); notify('Version marquée à jour.');
-  }
-  else if (action === 'clear') confirmAction('Effacer les données ?', 'Toutes les applications et tout l’historique local seront supprimés.', 'confirm-clear');
-  else if (action === 'confirm-clear') {
-    data.apps = []; data.events = []; data.checked = null; persist(); closeDialog(); render(); notify('Données effacées.');
-  }
-  else if (action === 'export') {
-    const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)], { type: 'application/json' }));
-    const a = document.createElement('a'); a.href = url; a.download = 'versionhub-export.json'; a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
+  else if (action === 'check-release') void checkRelease();
+  else if (action === 'install') {
+    const u = updates.find(x => x.packageId === id);
+    if (u) modal('Installer la mise à jour ?', '<p>'+esc(u.name)+' · '+esc(u.latest)+' via WinGet.</p><div class="dialog-actions">'+button('close','Annuler','close')+button('confirm-install','Installer','download','button primary',id)+'</div>');
+  } else if (action === 'confirm-install') void installPackage(id);
+  else if (action === 'plan') {
+    const u = updates.find(x => x.packageId === id);
+    if (u) modal('Planifier '+u.name,'<form id="plan-form" data-id="'+esc(id)+'"><label>Date prévue<input type="date" name="date" required value="'+esc(data.plans[id] || '')+'"/></label><div class="dialog-actions">'+button('close','Annuler','close')+'<button class="button primary">Enregistrer</button></div></form>');
+  } else if (action === 'self-install' && release?.available) {
+    modal('Mettre à jour VersionHub ?', '<p>La version '+esc(release.version)+' sera téléchargée depuis GitHub. VersionHub se fermera pour lancer l’installateur Windows.</p><div class="dialog-actions">'+button('close','Annuler','close')+button('confirm-self','Télécharger et installer','download','button primary')+'</div>');
+  } else if (action === 'confirm-self') void installSelf();
 });
 document.addEventListener('submit', e => {
   const form = e.target as HTMLFormElement;
-  if (form.id !== 'app-form' && form.id !== 'settings-form') return;
-  e.preventDefault();
-  const fd = new FormData(form);
-  const val = (key: string) => String(fd.get(key) || '').trim();
+  if (form.id !== 'settings-form' && form.id !== 'plan-form') return;
+  e.preventDefault(); const fd = new FormData(form);
   if (form.id === 'settings-form') {
-    if (!val('workspace')) return;
-    data.workspace = val('workspace'); persist(); render(); notify('Paramètres enregistrés.'); return;
+    const name = String(fd.get('workspace') || '').trim();
+    if (name) { data.workspace = name; save(); render(); notify('Paramètres enregistrés.'); }
+  } else {
+    const date = String(fd.get('date') || '');
+    if (date && form.dataset.id) { data.plans[form.dataset.id] = date; record(form.dataset.id,'Mise à jour prévue le '+dateLabel(date)); closeDialog(); render(); notify('Date enregistrée.'); }
   }
-  if (!val('name') || !val('current') || !val('latest')) return;
-  const a: AppItem = { id: form.dataset.id!, name: val('name'), category: val('category'), current: val('current'), latest: val('latest'), planned: val('planned'), color: val('color') };
-  if (a.current === a.latest) a.planned = '';
-  const index = data.apps.findIndex(x => x.id === a.id);
-  if (index >= 0) data.apps[index] = a; else data.apps.unshift(a);
-  record(a.name, index >= 0 ? 'Informations mises à jour' : 'Application ajoutée · version '+a.current);
-  persist(); closeDialog(); render(); notify('Application enregistrée.');
 });
 document.addEventListener('keydown', e => {
-  if (e.key === '/' && !overlay.querySelector('dialog[open]') && !(e.target instanceof HTMLInputElement) && !(e.target instanceof HTMLSelectElement) && !(e.target instanceof HTMLTextAreaElement)) {
+  if (e.key === '/' && !overlay.querySelector('dialog[open]') && !(e.target instanceof HTMLInputElement)) {
     e.preventDefault(); root.querySelector<HTMLInputElement>('#search')?.focus();
   }
 });
-render();
+render(); void refresh(); void checkRelease();

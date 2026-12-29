@@ -1,4 +1,6 @@
 use serde::Serialize;
+mod app_update;
+mod inventory;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,7 +159,13 @@ async fn install_update(package_id: String, source: String) -> Result<(), String
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![scan_updates, install_update])
+        .invoke_handler(tauri::generate_handler![
+            scan_updates,
+            install_update,
+            inventory::scan_inventory,
+            app_update::check_app_update,
+            app_update::install_app_update
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
