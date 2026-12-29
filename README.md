@@ -4,7 +4,7 @@ Téléchargement de l’installateur Windows dans les [releases GitHub](https://
 
 ## Publication
 
-Un tag de version, par exemple `v0.1.0`, déclenche GitHub Actions. Le workflow compile l’installateur NSIS Windows et l’ajoute à la release correspondante. Le numéro doit correspondre aux versions de `package.json`, `src-tauri/Cargo.toml` et `src-tauri/tauri.conf.json`.
+Un tag de version, par exemple `v0.1.1`, déclenche GitHub Actions. Le workflow compile l’installateur NSIS Windows et l’ajoute à la release correspondante. Le numéro doit correspondre aux versions de `package.json`, `src-tauri/Cargo.toml` et `src-tauri/tauri.conf.json`.
 
 Application de bureau Tauri pour suivre les versions des logiciels sous Windows.
 
